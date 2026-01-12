@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._fields import Field, FieldArray
+from ._fields import GF, FieldArray
 from ._helper import export, verify_isinstance
 from ._prime import is_prime
 from .typing import ArrayLike
@@ -17,6 +17,7 @@ def ntt(
     x: ArrayLike,
     size: int | None = None,
     modulus: int | None = None,
+    omega: int | None = None,
 ) -> FieldArray:
     r"""
     Computes the Number-Theoretic Transform (NTT) of $x$.
@@ -30,6 +31,9 @@ def ntt(
             divide $p - 1$). The default is `None` which corresponds to the smallest $p$ that satisfies
             the criteria. However, if $x$ is a $\mathrm{GF}(p)$ array, then `None` corresponds to
             $p$ from the specified field.
+        omega: A custom primitive $N$-th root of unity. The default is `None` which computes
+            the root automatically. Use this when you need a specific root for compatibility with
+            other implementations that use different root conventions.
 
     Returns:
         The NTT $X$ of the input $x$, with length $N$. The output is a $\mathrm{GF}(p)$ array.
@@ -115,7 +119,7 @@ def ntt(
     if modulus is None and isinstance(x, FieldArray):
         modulus = type(x).characteristic
 
-    return _ntt(x, size=size, modulus=modulus, forward=True)
+    return _ntt(x, size=size, modulus=modulus, omega=omega, forward=True)
 
 
 @export
@@ -123,6 +127,7 @@ def intt(
     X: ArrayLike,
     size: int | None = None,
     modulus: int | None = None,
+    omega: int | None = None,
     scaled: bool = True,
 ) -> FieldArray:
     r"""
@@ -137,6 +142,10 @@ def intt(
             must divide $p - 1$). The default is `None` which corresponds to the smallest $p$ that
             satisfies the criteria. However, if $x$ is a $\mathrm{GF}(p)$ array, then `None` corresponds
             to $p$ from the specified field.
+        omega: A custom primitive $N$-th root of unity. The default is `None` which computes the root
+            automatically. For INTT, this should be the INVERSE of the root used for NTT. Use this when
+            you need a specific root for compatibility with other implementations that use different
+            root conventions.
         scaled: Indicates to scale the INTT output by $N$. The default is `True`. If `True`,
             $x = \mathrm{INTT}(\mathrm{NTT}(x))$. If `False`, $Nx = \mathrm{INTT}(\mathrm{NTT}(x))$.
 
@@ -233,12 +242,13 @@ def intt(
     if modulus is None and isinstance(X, FieldArray):
         modulus = type(X).characteristic
 
-    return _ntt(X, size=size, modulus=modulus, forward=False, scaled=scaled)
+    return _ntt(X, size=size, modulus=modulus, omega=omega, forward=False, scaled=scaled)
 
 
-def _ntt(x, size=None, modulus=None, forward=True, scaled=True):
+def _ntt(x, size=None, modulus=None, omega=None, forward=True, scaled=True):
     verify_isinstance(size, int, optional=True)
     verify_isinstance(modulus, int, optional=True)
+    verify_isinstance(omega, int, optional=True)
     verify_isinstance(forward, bool)
     verify_isinstance(scaled, bool)
 
@@ -265,14 +275,14 @@ def _ntt(x, size=None, modulus=None, forward=True, scaled=True):
             f"Argument 'modulus' must be at least the max value of the input which is {np.max(x)}, not {modulus}."
         )
 
-    field = Field(modulus)  # The prime field GF(p)
+    field = GF(modulus)  # The prime field GF(p)
 
     x = field(x)
     if forward:
         norm = "forward" if scaled else "backward"
-        y = np.fft.fft(x, n=size)
+        y = field._fft(x, n=size, omega=omega)
     else:
         norm = "backward" if scaled else "forward"
-        y = np.fft.ifft(x, n=size, norm=norm)
+        y = field._ifft(x, n=size, norm=norm, omega=omega)
 
     return y

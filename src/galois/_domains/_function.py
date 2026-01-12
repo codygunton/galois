@@ -174,7 +174,7 @@ class fft_jit(Function):
 
     _direction = "forward"
 
-    def __call__(self, x: Array, n=None, axis=-1, norm=None) -> Array:
+    def __call__(self, x: Array, n=None, axis=-1, norm=None, omega=None) -> Array:
         verify_isinstance(x, self.field)
         norm = "backward" if norm is None else norm
         if not axis == -1:
@@ -190,9 +190,13 @@ class fft_jit(Function):
         elif n > x.size:
             x = np.append(x, self.field.Zeros(n - x.size))
 
-        omega = self.field.primitive_root_of_unity(n)
-        if self._direction == "backward":
-            omega = omega**-1
+        # Use provided omega or compute automatically
+        if omega is not None:
+            omega = self.field(omega)
+        else:
+            omega = self.field.primitive_root_of_unity(n)
+            if self._direction == "backward":
+                omega = omega**-1
         factors = self._prime_factors(n)
 
         if self.field.ufunc_mode != "python-calculate":
