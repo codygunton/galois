@@ -198,6 +198,11 @@ class FieldArray(Array, metaclass=FieldArrayMeta):
         if cls.dtypes == [np.object_]:
             array = np.array(iterable, dtype=object)
             array = cls._verify_element_types_and_convert(array, object_=True)
+        elif cls.dtypes[-1] == np.uint64:
+            # For uint64 fields (e.g., Goldilocks prime), large elements may exceed
+            # int64.max but fit in uint64. numpy's default int inference would produce
+            # object_ dtype for such values, so request uint64 explicitly.
+            array = np.array(iterable, dtype=np.uint64)
         else:
             # Try to convert to an integer array in one shot
             array = np.array(iterable)

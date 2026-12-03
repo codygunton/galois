@@ -406,13 +406,20 @@ class evaluate_elementwise_jit(Function):
     Evaluates the polynomial f(x) elementwise at xi.
     """
 
+    def __init__(self, field):
+        super().__init__(field)
+        if field.dtypes[-1] == np.uint64:
+            from numba import uint64
+            self._SIGNATURE = numba.types.FunctionType(uint64[:](uint64[:], uint64[:]))
+
     def __call__(self, coeffs: Array, x: Array) -> Array:
         dtype = x.dtype
         shape = x.shape
         x = np.atleast_1d(x.flatten())
 
         if self.field.ufunc_mode != "python-calculate":
-            y = self.jit(coeffs.astype(np.int64), x.astype(np.int64))
+            jit_dtype = self.field.dtypes[-1]
+            y = self.jit(coeffs.astype(jit_dtype), x.astype(jit_dtype))
             y = y.astype(dtype)
         else:
             y = self.python(coeffs.view(np.ndarray), x.view(np.ndarray))
@@ -445,14 +452,21 @@ class roots_jit(Function):
     Finds the roots of the polynomial f(x).
     """
 
+    def __init__(self, field):
+        super().__init__(field)
+        if field.dtypes[-1] == np.uint64:
+            from numba import uint64
+            self._SIGNATURE = numba.types.FunctionType(uint64[:, :](int64[:], uint64[:], uint64))
+
     def __call__(self, nonzero_degrees: np.ndarray, nonzero_coeffs: Array) -> Array:
         verify_isinstance(nonzero_degrees, np.ndarray)
         verify_isinstance(nonzero_coeffs, self.field)
         dtype = nonzero_coeffs.dtype
 
         if self.field.ufunc_mode != "python-calculate":
+            jit_dtype = self.field.dtypes[-1]
             roots = self.jit(
-                nonzero_degrees.astype(np.int64), nonzero_coeffs.astype(np.int64), int(self.field.primitive_element)
+                nonzero_degrees.astype(np.int64), nonzero_coeffs.astype(jit_dtype), jit_dtype(int(self.field.primitive_element))
             )[0, :]
             roots = roots.astype(dtype)
         else:

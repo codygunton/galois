@@ -12,6 +12,9 @@ from .._domains._ufunc import UFuncMixin
 from .._prime import is_prime
 
 
+_GOLDILOCKS_PRIME = 0xFFFFFFFF00000001  # 2^64 - 2^32 + 1
+
+
 class UFuncMixin_p_1(UFuncMixin):
     """
     A mixin class that provides explicit calculation arithmetic for all GF(p) classes.
@@ -20,23 +23,36 @@ class UFuncMixin_p_1(UFuncMixin):
     @classmethod
     def _assign_ufuncs(cls):
         super()._assign_ufuncs()
-        cls._add = _calculate.add_modular(cls, always_calculate=True)
-        cls._negative = _calculate.negative_modular(cls, always_calculate=True)
-        cls._subtract = _calculate.subtract_modular(cls, always_calculate=True)
-        cls._multiply = _calculate.multiply_modular(cls)
-        cls._reciprocal = _calculate.reciprocal_modular_egcd(cls)
+        if cls._characteristic == _GOLDILOCKS_PRIME:
+            # Goldilocks prime: use uint64 arithmetic with schoolbook multiply
+            cls._add = _calculate.add_goldilocks(cls, always_calculate=True)
+            cls._negative = _calculate.negative_goldilocks(cls, always_calculate=True)
+            cls._subtract = _calculate.subtract_goldilocks(cls, always_calculate=True)
+            cls._multiply = _calculate.multiply_goldilocks(cls)
+            cls._reciprocal = _calculate.reciprocal_goldilocks(cls)
+        else:
+            cls._add = _calculate.add_modular(cls, always_calculate=True)
+            cls._negative = _calculate.negative_modular(cls, always_calculate=True)
+            cls._subtract = _calculate.subtract_modular(cls, always_calculate=True)
+            cls._multiply = _calculate.multiply_modular(cls)
+            cls._reciprocal = _calculate.reciprocal_modular_egcd(cls)
         cls._divide = _calculate.divide(cls)
         cls._power = _calculate.power_square_and_multiply(cls)
         cls._log = _calculate.log_pohlig_hellman(cls)
         cls._sqrt = _calculate.sqrt(cls)
-
         cls._positive_power = _calculate.positive_power_square_and_multiply(cls)
 
     @classmethod
     def _determine_dtypes(cls) -> list[np.dtype]:
         """
         The only valid dtypes are ones that can hold x*x for x in [0, order).
+
+        For Goldilocks (p = 2^64 - 2^32 + 1): elements fit in uint64 and the
+        schoolbook multiply avoids computing (p-1)^2 directly, so bypass the
+        standard (order-1)^2 check.
         """
+        if cls._characteristic == _GOLDILOCKS_PRIME:
+            return [np.uint64]
         max_dtype = DTYPES[-1]
         dtypes = [
             dtype

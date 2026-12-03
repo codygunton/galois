@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from .._polys import Poly
     from ._array import Array
 
-DTYPES = [np.uint8, np.uint16, np.uint32, np.int8, np.int16, np.int32, np.int64]
+DTYPES = [np.uint8, np.uint16, np.uint32, np.int8, np.int16, np.int32, np.int64, np.uint64]
 
 
 class ArrayMeta(abc.ABCMeta):
@@ -39,6 +39,11 @@ class ArrayMeta(abc.ABCMeta):
         if cls._dtypes == [np.object_]:
             cls._default_ufunc_mode = "python-calculate"
             cls._ufunc_modes = ["python-calculate"]
+        elif cls._dtypes == [np.uint64]:
+            # uint64-only field (e.g., Goldilocks): jit-calculate only.
+            # jit-lookup is infeasible since a lookup table would require ~2*p entries.
+            cls._default_ufunc_mode = "jit-calculate"
+            cls._ufunc_modes = ["jit-calculate", "python-calculate"]
         elif cls._order <= 2**20:
             cls._default_ufunc_mode = "jit-lookup"
             cls._ufunc_modes = ["jit-lookup", "jit-calculate", "python-calculate"]

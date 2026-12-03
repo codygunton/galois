@@ -18,6 +18,10 @@ from ._array import Array
 
 DTYPE = np.int64
 
+# Multiplicative identity placeholder; overridden per-field in set_calculate_globals()
+# to match the field's dtype (int64 for standard fields, uint64 for Goldilocks).
+_POWER_ONE = np.int64(1)
+
 
 @numba.jit(["int64[:](int64, int64, int64)"], nopython=True, cache=True)
 def int_to_vector(a: int, characteristic: int, degree: int) -> np.ndarray:
@@ -123,6 +127,162 @@ def set_helper_globals(field: Type[Array]):
         VECTOR_TO_INT = vector_to_int.py_func
         EGCD = egcd.py_func
         CRT = crt.py_func
+
+
+###############################################################################
+# Goldilocks prime (p = 2^64 - 2^32 + 1) JIT helpers and ufunc classes
+###############################################################################
+
+GOLDILOCKS_PRIME = 0xFFFFFFFF00000001  # Used for isinstance checks (Python int)
+
+
+@numba.jit(numba.uint64(numba.uint64, numba.uint64), nopython=True, cache=True)
+def _gl_add(a, b):
+    """(a + b) mod p for Goldilocks prime p = 2^64 - 2^32 + 1, a,b in [0,p)."""
+    P = np.uint64(0xFFFFFFFF00000001)
+    MASK32 = np.uint64(0xFFFFFFFF)
+    s = a + b  # wrapping uint64 add
+    if s < a:  # overflow: true_sum = s + 2^64, result = s + (2^32-1) mod p
+        s += MASK32  # s < p so s + MASK32 < p + MASK32 = 2^64, no uint64 overflow
+        if s >= P:
+            s -= P
+    elif s >= P:
+        s -= P
+    return s
+
+
+@numba.jit(numba.uint64(numba.uint64, numba.uint64), nopython=True, cache=True)
+def _gl_sub(a, b):
+    """(a - b) mod p for Goldilocks prime p = 2^64 - 2^32 + 1, a,b in [0,p)."""
+    MASK32 = np.uint64(0xFFFFFFFF)
+    if a >= b:
+        return a - b
+    # a < b: wrapping uint64 gives a - b + 2^64; subtract 2^64 - p = 2^32 - 1
+    return (a - b) - MASK32  # = a - b + 2^64 - (2^32-1) = a - b + p, in [1, p)
+
+
+@numba.jit(numba.uint64(numba.uint64, numba.uint64), nopython=True, cache=True)
+def _gl_mul(a, b):
+    """(a * b) mod p for Goldilocks prime p = 2^64 - 2^32 + 1, a,b in [0,p).
+
+    Uses 32-bit schoolbook decomposition to avoid 128-bit intermediates.
+    All partial products fit in uint64 since (2^32-1)^2 = 2^64-2^33+1 < p.
+
+    Key identity exploited: 2^64 ≡ 2^32 - 1  (mod p)
+    """
+    M = np.uint64(0xFFFFFFFF)
+    SHIFT = np.uint64(32)
+
+    a0 = a & M;  a1 = a >> SHIFT
+    b0 = b & M;  b1 = b >> SHIFT
+
+    # 4 partial products, each < p (verified: (2^32-1)^2 < p)
+    c00 = a0 * b0
+    c01 = a0 * b1
+    c10 = a1 * b0
+    c11 = a1 * b1
+
+    # a*b = c11*2^64 + (c01+c10)*2^32 + c00
+    #
+    # Reduce c11*2^64 using 2^64 ≡ 2^32-1:
+    #   c11*(2^32-1) = c11*2^32 - c11
+    #   c11*2^32: split c11 = c11_hi*2^32 + c11_lo
+    #     => c11*2^32 = c11_hi*2^64 + c11_lo*2^32 ≡ c11_hi*(2^32-1) + c11_lo*2^32
+    #   So c11*(2^32-1) ≡ c11_hi*(2^32-1) + c11_lo*2^32 - c11  (mod p)
+    c11_lo = c11 & M;  c11_hi = c11 >> SHIFT
+    t1 = c11_hi * M        # c11_hi*(2^32-1): fits in uint64 (< 2^64)
+    t2 = c11_lo << SHIFT   # c11_lo*2^32:     fits in uint64 (< 2^64)
+    T = _gl_add(t1, t2)    # both < p, add mod p
+    T = _gl_sub(T, c11)    # subtract c11 mod p
+
+    # Reduce (c01+c10)*2^32:
+    #   c01+c10 may carry into bit 64; track carry (2^64 ≡ 2^32-1, 2^96 ≡ -1)
+    #   (c01+c10)*2^32 ≡ c_mid*2^32 - carry  (mod p)
+    c_mid = c01 + c10
+    carry = np.uint64(1) if c_mid < c01 else np.uint64(0)
+
+    c_mid_lo = c_mid & M;  c_mid_hi = c_mid >> SHIFT
+    t3 = c_mid_hi * M       # fits in uint64
+    t4 = c_mid_lo << SHIFT  # fits in uint64
+    Mid = _gl_add(t3, t4)
+    if carry:
+        Mid = _gl_sub(Mid, np.uint64(1))  # 2^96 ≡ -1 (mod p)
+
+    # Accumulate all contributions mod p
+    result = _gl_add(T, Mid)
+    result = _gl_add(result, c00)
+    return result
+
+
+class add_goldilocks(_lookup.add_ufunc):
+    """Addition mod Goldilocks prime using wrapping uint64 with overflow correction."""
+
+    def set_calculate_globals(self):
+        pass
+
+    @staticmethod
+    def calculate(a: np.uint64, b: np.uint64) -> np.uint64:
+        return _gl_add(a, b)
+
+
+class negative_goldilocks(_lookup.negative_ufunc):
+    """Additive inverse mod Goldilocks prime: -a = p - a for a > 0."""
+
+    def set_calculate_globals(self):
+        pass
+
+    @staticmethod
+    def calculate(a: np.uint64) -> np.uint64:
+        if a == np.uint64(0):
+            return np.uint64(0)
+        return np.uint64(0xFFFFFFFF00000001) - a
+
+
+class subtract_goldilocks(_lookup.subtract_ufunc):
+    """Subtraction mod Goldilocks prime using wrapping uint64 underflow correction."""
+
+    def set_calculate_globals(self):
+        pass
+
+    @staticmethod
+    def calculate(a: np.uint64, b: np.uint64) -> np.uint64:
+        return _gl_sub(a, b)
+
+
+class multiply_goldilocks(_lookup.multiply_ufunc):
+    """Multiplication mod Goldilocks prime via 32-bit schoolbook decomposition."""
+
+    def set_calculate_globals(self):
+        pass
+
+    @staticmethod
+    def calculate(a: np.uint64, b: np.uint64) -> np.uint64:
+        return _gl_mul(a, b)
+
+
+class reciprocal_goldilocks(_lookup.reciprocal_ufunc):
+    """Multiplicative inverse mod Goldilocks prime via Fermat: a^(p-2) mod p.
+
+    Uses square-and-multiply with _gl_mul. p-2 = 0xFFFFFFFEFFFFFFFF.
+    """
+
+    def set_calculate_globals(self):
+        pass
+
+    @staticmethod
+    def calculate(a: np.uint64) -> np.uint64:
+        a = np.uint64(a)  # ensure uint64 even when called from Python mode with Python int
+        if a == np.uint64(0):
+            raise ZeroDivisionError("Cannot compute the multiplicative inverse of 0 in a Galois field.")
+        exp = np.uint64(0xFFFFFFFEFFFFFFFF)  # p - 2
+        result = np.uint64(1)
+        base = a
+        while exp > np.uint64(0):
+            if exp & np.uint64(1):
+                result = np.uint64(_gl_mul(result, base))  # cast: _gl_mul returns Python int from Python mode
+            base = np.uint64(_gl_mul(base, base))
+            exp >>= np.uint64(1)
+        return result
 
 
 ###############################################################################
@@ -528,8 +688,9 @@ class positive_power_square_and_multiply(_lookup.power_ufunc):
     """
 
     def set_calculate_globals(self):
-        global MULTIPLY
+        global MULTIPLY, _POWER_ONE
         MULTIPLY = self.field._multiply.ufunc
+        _POWER_ONE = self.field.dtypes[-1](1)
 
     @staticmethod
     def calculate(a: int, b: int) -> int:
@@ -537,19 +698,25 @@ class positive_power_square_and_multiply(_lookup.power_ufunc):
             raise ZeroDivisionError("Cannot compute the multiplicative inverse of 0 in a Galois field.")
         assert b >= 0
 
-        if b == 0:
-            return 1
-
         c_square = a  # The "squaring" part
-        c_mult = 1  # The "multiplicative" part
+        c_mult = _POWER_ONE  # The "multiplicative" part
+        # Derive typed zero and two from _POWER_ONE to prevent Numba from choosing float64
+        # when mixing uint64 with Python int literals. For b > 2^53 (float64 precision limit),
+        # `b % 2` with a Python int literal `2` causes Numba to float-coerce b, silently losing
+        # the LSB and making odd exponents appear even. Using typed constants avoids this.
+        _zero = _POWER_ONE - _POWER_ONE
+        _two = _POWER_ONE + _POWER_ONE
 
-        while b > 1:
-            if b % 2 == 0:
+        if b == _zero:
+            return c_mult
+
+        while b > _POWER_ONE:
+            if b % _two == _zero:
                 c_square = MULTIPLY(c_square, c_square)
-                b //= 2
+                b //= _two
             else:
                 c_mult = MULTIPLY(c_mult, c_square)
-                b -= 1
+                b -= _POWER_ONE
         c = MULTIPLY(c_mult, c_square)
 
         return c
@@ -572,9 +739,10 @@ class power_square_and_multiply(_lookup.power_ufunc):
     """
 
     def set_calculate_globals(self):
-        global RECIPROCAL, POSITIVE_POWER
+        global RECIPROCAL, POSITIVE_POWER, _POWER_ONE
         RECIPROCAL = self.field._reciprocal.ufunc
         POSITIVE_POWER = self.field._positive_power.ufunc
+        _POWER_ONE = self.field.dtypes[-1](1)
 
     @staticmethod
     def calculate(a: int, b: int) -> int:
@@ -582,7 +750,7 @@ class power_square_and_multiply(_lookup.power_ufunc):
             raise ZeroDivisionError("Cannot compute the multiplicative inverse of 0 in a Galois field.")
 
         if b == 0:
-            c = 1
+            c = _POWER_ONE
         elif b > 0:
             c = POSITIVE_POWER(a, b)
         else:

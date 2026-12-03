@@ -14,6 +14,10 @@ import numpy.typing as npt
 from numba import int64
 
 from .._helper import verify_isinstance
+
+# Scalar type cast for field-element arithmetic in JIT functions.
+# Overridden per-field in set_globals() to match the field's dtype (int64 standard, uint64 Goldilocks).
+_FFT_CAST = np.int64
 from .._prime import factors as _factors
 from ._meta import ArrayMeta
 
@@ -113,6 +117,12 @@ class convolve_jit(Function):
     Function dispatcher to convolve two 1-D arrays.
     """
 
+    def __init__(self, field):
+        super().__init__(field)
+        if field.dtypes[-1] == np.uint64:
+            from numba import uint64
+            self._SIGNATURE = numba.types.FunctionType(uint64[:](uint64[:], uint64[:]))
+
     def __call__(self, a: Array, b: Array, mode="full") -> Array:
         verify_isinstance(a, self.field)
         verify_isinstance(b, self.field)
@@ -121,7 +131,8 @@ class convolve_jit(Function):
         dtype = a.dtype
 
         if self.field.ufunc_mode != "python-calculate":
-            c = self.jit(a.astype(np.int64), b.astype(np.int64))
+            jit_dtype = self.field.dtypes[-1]
+            c = self.jit(a.astype(jit_dtype), b.astype(jit_dtype))
             c = c.astype(dtype)
         else:
             c = self.python(a.view(np.ndarray), b.view(np.ndarray))
@@ -174,6 +185,18 @@ class fft_jit(Function):
 
     _direction = "forward"
 
+    def __init__(self, field):
+        super().__init__(field)
+        if field.dtypes[-1] == np.uint64:
+            from numba import uint64
+            self._SIGNATURE = numba.types.FunctionType(
+                uint64[:](
+                    uint64[:],
+                    uint64,
+                    numba.types.Array(int64, 1, "C", readonly=True),
+                )
+            )
+
     def __call__(self, x: Array, n=None, axis=-1, norm=None, omega=None) -> Array:
         verify_isinstance(x, self.field)
         norm = "backward" if norm is None else norm
@@ -202,7 +225,8 @@ class fft_jit(Function):
         if self.field.ufunc_mode != "python-calculate":
             # NOTE: Performing x.astype() returns a copy of x, which is necessary to prevent modifying the original
             #       array in-place
-            y = self.jit(x.astype(np.int64), np.int64(omega), factors)
+            jit_dtype = self.field.dtypes[-1]
+            y = self.jit(x.astype(jit_dtype), jit_dtype(int(omega)), factors)
             y = y.astype(dtype)
         else:
             # NOTE: Make a copy of x to prevent modifying the original array in-place
@@ -233,11 +257,12 @@ class fft_jit(Function):
         return factors
 
     def set_globals(self):
-        global ADD, SUBTRACT, MULTIPLY, POWER
+        global ADD, SUBTRACT, MULTIPLY, POWER, _FFT_CAST
         ADD = self.field._add.ufunc_call_only
         SUBTRACT = self.field._subtract.ufunc_call_only
         MULTIPLY = self.field._multiply.ufunc_call_only
         POWER = self.field._power.ufunc_call_only
+        _FFT_CAST = self.field.dtypes[-1]
 
     _SIGNATURE = numba.types.FunctionType(
         int64[:](
@@ -323,8 +348,10 @@ class fft_jit(Function):
             q = N // (m * r)  # Number of blocks at this stage
             # Invariant: N == m * r * q
 
-            twiddle = 1  # Running twiddle factor (advances by omega^q each step)
-            twiddle_step = POWER(omega, q)  # Twiddle step for this stage: omega^(N / (m*r)) = omega^q
+            # _FFT_CAST casts integer scalars to the field's storage dtype to avoid Numba
+            # defaulting to float64 when mixing uint64 field elements with int literals.
+            twiddle = _FFT_CAST(1)  # Running twiddle factor (advances by omega^q each step)
+            twiddle_step = POWER(omega, _FFT_CAST(q))  # Twiddle step for this stage: omega^(N / (m*r)) = omega^q
 
             # Reinterpret the flat buffers as 3-D views to express the Cooley–Tukey grouping:
             #   in_view[k, qi, b]  : k-th subblock (0..r-1), within block qi, at offset b

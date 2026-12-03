@@ -109,10 +109,12 @@ class UFunc:
         if key_2 not in self._CACHE_CALCULATE[key_1]:
             self.set_calculate_globals()  # Set the globals once before JIT compiling the function
 
+            # Use uint64 signatures for fields that require uint64 storage (e.g., Goldilocks)
+            dt = "uint64" if self.field.dtypes[-1] == np.uint64 else "int64"
             if self.type == "unary":
-                ufunc = numba.vectorize(["int64(int64)"], nopython=True)(self.calculate)
+                ufunc = numba.vectorize([f"{dt}({dt})"], nopython=True)(self.calculate)
             else:
-                ufunc = numba.vectorize(["int64(int64, int64)"], nopython=True)(self.calculate)
+                ufunc = numba.vectorize([f"{dt}({dt}, {dt})"], nopython=True)(self.calculate)
             self._CACHE_CALCULATE[key_1][key_2] = ufunc
 
         return self._CACHE_CALCULATE[key_1][key_2]
@@ -716,4 +718,11 @@ class UFuncMixin(np.ndarray, metaclass=ArrayMeta):
         # We call power here instead of `super().__pow__(other)` because when doing so `x ** GF(2)` will invoke
         # `np.square(x)` and not throw a TypeError. This way `np.power(x, GF(2))` is called which correctly checks
         # whether the second argument is an integer.
+        #
+        # For fields stored as uint64 (e.g., Goldilocks), numpy cannot cast a negative Python int to uint64.
+        # Intercept negative scalar exponents and compute via reciprocal + positive power.
+        field = type(self)
+        if field.dtypes[-1] == np.uint64 and isinstance(other, (int, np.integer)) and other < 0:
+            inv = field(1) / self
+            return np.power(inv, -other)
         return np.power(self, other)
